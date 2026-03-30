@@ -28,6 +28,10 @@ export function AmbiencePlayer() {
   const sakuraGainRef = useRef<GainNode | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
 
+  // Fallback synth (in case mp3 files are missing or blocked).
+  const synthStopRef = useRef<(() => void) | null>(null);
+  const synthStartedRef = useRef(false);
+
   const audioUrls = useMemo(
     () => ({
       canon: "/audio/canon.mp3",
@@ -35,6 +39,96 @@ export function AmbiencePlayer() {
     }),
     []
   );
+
+  const startSynthFallback = (ctx: AudioContext) => {
+    if (synthStartedRef.current) return;
+    const canonGain = canonGainRef.current;
+    const sakuraGain = sakuraGainRef.current;
+    if (!canonGain || !sakuraGain) return;
+
+    synthStartedRef.current = true;
+
+    const mkPad = (target: GainNode, preset: { baseHz: number; detune: number; filterHz: number; wobbleHz: number }) => {
+      const oscA = ctx.createOscillator();
+      oscA.type = "triangle";
+      oscA.frequency.value = preset.baseHz;
+      oscA.detune.value = preset.detune;
+
+      const oscB = ctx.createOscillator();
+      oscB.type = "sine";
+      oscB.frequency.value = preset.baseHz * 2;
+      oscB.detune.value = preset.detune * 0.6;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.value = preset.filterHz;
+      filter.Q.value = 0.75;
+
+      const amp = ctx.createGain();
+      amp.gain.value = 0.018;
+
+      const lfo = ctx.createOscillator();
+      lfo.type = "sine";
+      lfo.frequency.value = preset.wobbleHz;
+
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.value = 0.02;
+
+      lfo.connect(lfoGain);
+      lfoGain.connect(amp.gain);
+
+      oscA.connect(filter);
+      oscB.connect(filter);
+      filter.connect(amp);
+      amp.connect(target);
+
+      oscA.start();
+      oscB.start();
+      lfo.start();
+
+      return { oscA, oscB, lfo, filter, amp };
+    };
+
+    // Two distinct pads (day vs night) so crossfade is obvious.
+    const day = mkPad(canonGain, { baseHz: 220, detune: 7, filterHz: 1500, wobbleHz: 0.22 });
+    const night = mkPad(sakuraGain, { baseHz: 246.94, detune: -9, filterHz: 1850, wobbleHz: 0.27 });
+
+    // Gentle rhythmic pulses so you can perceive "music" clearly.
+    const bpm = 92;
+    const beatSec = 60 / bpm;
+    let nextAt = ctx.currentTime + 0.12;
+
+    const pulse = (t: number, node: { amp: GainNode; filter: BiquadFilterNode }, peak: number) => {
+      node.amp.gain.cancelScheduledValues(t);
+      node.amp.gain.setValueAtTime(0.014, t);
+      node.amp.gain.linearRampToValueAtTime(peak, t + 0.012);
+      node.amp.gain.exponentialRampToValueAtTime(0.018, t + beatSec * 0.32);
+      node.filter.frequency.setTargetAtTime(1100 + Math.random() * 700, t, 0.02);
+    };
+
+    const interval = window.setInterval(() => {
+      const now = ctx.currentTime;
+      while (nextAt < now + 0.18) {
+        pulse(nextAt, { amp: day.amp, filter: day.filter }, 0.085);
+        pulse(nextAt, { amp: night.amp, filter: night.filter }, 0.095);
+        nextAt += beatSec;
+      }
+    }, 120);
+
+    synthStopRef.current = () => {
+      window.clearInterval(interval);
+      try {
+        day.oscA.stop();
+        day.oscB.stop();
+        day.lfo.stop();
+        night.oscA.stop();
+        night.oscB.stop();
+        night.lfo.stop();
+      } catch {
+        // noop
+      }
+    };
+  };
 
   const createNoiseBuffer = (ctx: AudioContext) => {
     const frameCount = Math.max(1, Math.floor(ctx.sampleRate * 2));
@@ -81,8 +175,9 @@ export function AmbiencePlayer() {
 
     const now = ctx.currentTime;
     // Keep the day/night music transition, but make rain gentler ("spring drizzle").
-    const healingStyle = { music: 0.26, rain: 0.036, lowPass: 1460, highPass: 72 };
-    const etherealStyle = { music: 0.4, rain: 0.024, lowPass: 2380, highPass: 148 };
+    // Music volume is intentionally boosted so it stays audible on mobile/CI environments.
+    const healingStyle = { music: 0.36, rain: 0.036, lowPass: 1460, highPass: 72 };
+    const etherealStyle = { music: 0.55, rain: 0.024, lowPass: 2380, highPass: 148 };
     const targets = {
       music: lerp(healingStyle.music, etherealStyle.music, styleMix),
       rain: lerp(healingStyle.rain, etherealStyle.rain, styleMix),
@@ -220,8 +315,17 @@ export function AmbiencePlayer() {
     }
     applyAdaptiveTheme(3.6);
     if (ctx.state === "running") {
-      void canonAudioRef.current?.play().catch(() => {});
-      void sakuraAudioRef.current?.play().catch(() => {});
+      const canonOk = await canonAudioRef.current
+        ?.play()
+        .then(() => true)
+        .catch(() => false);
+      const sakuraOk = await sakuraAudioRef.current
+        ?.play()
+        .then(() => true)
+        .catch(() => false);
+
+      // If mp3 is missing/blocked, synth fallback guarantees you can hear music.
+      if (!canonOk && !sakuraOk) startSynthFallback(ctx);
     }
     return ctx.state === "running";
   };
@@ -310,6 +414,15 @@ export function AmbiencePlayer() {
           // noop
         }
       }
+      if (synthStopRef.current) {
+        try {
+          synthStopRef.current();
+        } catch {
+          // noop
+        }
+      }
+      synthStopRef.current = null;
+      synthStartedRef.current = false;
       graphBuiltRef.current = false;
       analyserRef.current = null;
       frequencyDataRef.current = null;
